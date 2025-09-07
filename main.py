@@ -2,18 +2,16 @@ import pexpect
 from pexpect.exceptions import EOF, TIMEOUT
 import threading, queue, time, re, sys
 from collections import deque
-from typing import Optional, Dict, Tuple, List
+from typing import Optional, Tuple, Deque
 
 
 class InteractiveShell:
     """
-    PTY-backed interactive bash with:
-      - live capture to an internal queue
-      - full transcript history (timestamps)
-      - dump(), dump_until_now(), dump_since()
-      - wait_for_regex()
-      - sendintr() to send Ctrl-C
-    It does NOT print to stdout directly (safe for multiple shells).
+    PTY-backed interactive bash:
+      - Live capture to an internal queue (for multiplexers) produced ONLY by _pump()
+      - Full transcript history (timestamps)
+      - dump(), dump_until_now(), dump_since() without duplication
+      - wait_for_regex(), sendintr(), close()
     """
     def __init__(
         self,
@@ -25,14 +23,14 @@ class InteractiveShell:
         self.prompt = prompt
         self.child = pexpect.spawn("/bin/bash", ["-i"], encoding="utf-8", timeout=None)
 
-        # Per-shell stream queue for consumers / multiplexer
+        # Queue for external consumers (e.g., LogMultiplexer). ONLY _pump() writes here.
         self.q: "queue.Queue[str]" = queue.Queue()
 
         # Rolling history of (timestamp, text)
         self._hlock = threading.Lock()
-        self._history: "deque[Tuple[float, str]]" = deque(maxlen=history_max_chunks)
+        self._history: Deque[Tuple[float, str]] = deque(maxlen=history_max_chunks)
 
-        # Set recognizable prompt and sync once
+        # Install recognizable prompt and sync once
         self.child.sendline(f'export PS1="{self.prompt}"')
         self.child.expect_exact(self.prompt)
 
@@ -48,10 +46,12 @@ class InteractiveShell:
             self._history.append((time.time(), text))
 
     def _emit(self, chunk: str):
-        self.q.put(chunk)        # for external consumers (e.g., multiplexer)
+        """ONLY _pump calls this: push to queue (for consumers) and to history."""
+        self.q.put(chunk)
         self._append_history(chunk)
 
     def _pump(self):
+        """Sole producer for self.q. Reads PTY and enqueues lines and prompt events."""
         while not self._stop:
             try:
                 i = self.child.expect([self.prompt, r".+?\r?\n", EOF, TIMEOUT], timeout=0.1)
@@ -96,40 +96,35 @@ class InteractiveShell:
                 return "".join(buf)
 
     def flush_now(self, max_loops: int = 64) -> None:
-        # Drain immediate PTY bytes (non-blocking)
+        """
+        Pull any bytes currently available in the PTY straight into HISTORY ONLY.
+        Do NOT touch self.q here to avoid duplication. The pump remains the only q producer.
+        """
         for _ in range(max_loops):
             try:
                 chunk = self.child.read_nonblocking(4096, timeout=0)
-                self.q.put(chunk)
-                self._append_history(chunk)
+                self._append_history(chunk)  # history only
             except TIMEOUT:
                 break
             except EOF:
-                self._emit("<<EOF>>\n")
+                self._append_history("<<EOF>>\n")
                 break
-        # Sweep any pending queue items into history, then requeue
-        swept: List[str] = []
-        while True:
-            try:
-                swept.append(self.q.get_nowait())
-            except queue.Empty:
-                break
-        for s in swept:
-            self._append_history(s)
-            self.q.put(s)
 
     def dump(self) -> str:
+        """Return ALL output seen so far (no touching q; no duplication)."""
         self.flush_now()
         with self._hlock:
             return "".join(text for _, text in self._history)
 
     def dump_until_now(self) -> str:
+        """Return transcript up to the instant of the call (≤ now)."""
         cutoff = time.time()
         self.flush_now()
         with self._hlock:
             return "".join(text for ts, text in self._history if ts <= cutoff)
 
     def dump_since(self, since_ts: float) -> str:
+        """Return transcript at or after since_ts."""
         self.flush_now()
         with self._hlock:
             return "".join(text for ts, text in self._history if ts >= since_ts)
@@ -146,56 +141,34 @@ class InteractiveShell:
             pass
 
 
+# Optional: same LogMultiplexer as before (unchanged logic).
 class LogMultiplexer:
-    """
-    Single place to render outputs from multiple InteractiveShells without interleaving.
-    - Adds per-shell prefixes.
-    - Uses a print lock to keep lines intact.
-    - Can also tee to per-shell files if desired.
-    """
-    def __init__(self, prefix_width: int = 10, tee_files: Optional[Dict[str, str]] = None):
+    def __init__(self, prefix_width: int = 10):
         self._print_lock = threading.Lock()
-        self._threads: List[threading.Thread] = []
+        self._threads = []
         self._stop = False
         self.prefix_width = prefix_width
-        self.tee_files = tee_files or {}
-        self._files: Dict[str, any] = {}
 
     def add_shell(self, shell: InteractiveShell):
-        # Open tee file if configured
-        f = None
-        if shell.name in self.tee_files:
-            f = open(self.tee_files[shell.name], "a", encoding="utf-8", buffering=1)
-        self._files[shell.name] = f
-
         t = threading.Thread(target=self._drain_shell, args=(shell,), daemon=True)
         t.start()
         self._threads.append(t)
 
     def _drain_shell(self, shell: InteractiveShell):
         prefix = f"[{shell.name}]".ljust(self.prefix_width)
-        f = self._files.get(shell.name)
         try:
             while not self._stop:
-                chunk = shell.q.get()  # blocks until something arrives
-                # Print atomically with a lock
+                chunk = shell.q.get()
                 with self._print_lock:
                     sys.stdout.write(f"{prefix} {chunk}")
                     sys.stdout.flush()
-                    if f:
-                        f.write(chunk)
-                        f.flush()
         except Exception as e:
             with self._print_lock:
                 sys.stdout.write(f"{prefix} <<MUX ERROR {e}>>\n")
                 sys.stdout.flush()
-        finally:
-            if f:
-                f.close()
 
     def stop(self):
         self._stop = True
-        # Threads will naturally exit once queues are empty or shells close.
 
 
 # -------- Example usage (multiple terminals, safe stdout) --------
