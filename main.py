@@ -13,12 +13,7 @@ class InteractiveShell:
       - dump(), dump_until_now(), dump_since() without duplication
       - wait_for_regex(), sendintr(), close()
     """
-    def __init__(
-        self,
-        name: str,
-        prompt: str = "<<<READY>>> ",
-        history_max_chunks: Optional[int] = None,  # None = unbounded
-    ):
+    def __init__(self, name: str, prompt: str = "<<<READY>>> ", history_max_chunks: Optional[int] = None):
         self.name = name
         self.prompt = prompt
         self.child = pexpect.spawn("/bin/bash", ["-i"], encoding="utf-8", timeout=None)
@@ -29,6 +24,9 @@ class InteractiveShell:
         # Rolling history of (timestamp, text)
         self._hlock = threading.Lock()
         self._history: Deque[Tuple[float, str]] = deque(maxlen=history_max_chunks)
+
+        # Track the timestamp of the last executed command
+        self._last_command_ts = time.time()
 
         # Install recognizable prompt and sync once
         self.child.sendline(f'export PS1="{self.prompt}"')
@@ -73,6 +71,7 @@ class InteractiveShell:
 
     # ------------ public API ------------
     def run(self, cmd: str) -> None:
+        self._last_command_ts = time.time()
         self.child.sendline(cmd)
 
     def sendintr(self) -> None:
@@ -129,6 +128,10 @@ class InteractiveShell:
         with self._hlock:
             return "".join(text for ts, text in self._history if ts >= since_ts)
 
+    def dump_since_last_command(self) -> str:
+        """Return output only after the last executed command (excluding previous commands)."""
+        return self.dump_since(self._last_command_ts)
+
     def close(self) -> None:
         self._stop = True
         try:
@@ -138,6 +141,17 @@ class InteractiveShell:
         try:
             self.child.close(force=True)
         except Exception:
+            pass
+
+    def wait_until_idle(self, prompt_regex: Optional[str] = None, timeout: Optional[float] = None) -> None:
+        """
+        Wait until the shell is idle, i.e., the prompt reappears after a command completes.
+        By default, waits for self.prompt or can use a custom prompt_regex.
+        """
+        pattern = prompt_regex if prompt_regex else re.escape(self.prompt)
+        try:
+            self.wait_for_regex(pattern, timeout=timeout)
+        except TimeoutError:
             pass
 
 
@@ -182,7 +196,7 @@ if __name__ == "__main__":
 
     # Start two long-running commands
     A.run('uvicorn app:app --reload')
-    B.run('python -u -c "import time; [print(f\'tick {i}\') or time.sleep(1) for i in range(5)]"')
+    B.run('python -u -c "import time; [print(f'"tick {i}" ) or time.sleep(1) for i in range(5)]")')
 
     # Wait until A's server reports ready (pattern visible via the queue)
     try:
@@ -190,10 +204,17 @@ if __name__ == "__main__":
     except TimeoutError:
         pass
 
+    # Wait until B's command completes and prompt reappears
+    B.wait_until_idle(timeout=15)
+
     # You can snapshot entire transcripts independently:
     snapA = A.dump_until_now()
     snapB = B.dump_until_now()
     # (Use these strings programmatically; printing is handled by the mux)
+
+    # Only output after last executed command:
+    outputA = A.dump_since_last_command()
+    outputB = B.dump_since_last_command()
 
     # Stop A gracefully (Ctrl-C), let B finish naturally
     A.sendintr()
